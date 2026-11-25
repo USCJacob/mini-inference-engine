@@ -22,17 +22,21 @@ class Transformer(nn.Module):
             hidden_size, vocab_size, bias=False
         )
 
-    def forward(self, input_ids):
-        # [B, T] -> [B, T, hidden_size]
-        x = self.embedding(input_ids)
+    def forward(self, input_ids, past_key_values=None):
+        if past_key_values is not None and len(past_key_values) != len(self.layers):
+            raise ValueError("缓存数量必须和 Transformer 层数一致")
 
-        # Pass through transformer blocks
-        for layer in self.layers:
-            x, _ = layer(x)
+        x = self.embedding(input_ids)  # [B, new_len, hidden_size]
+        new_key_values = []
+
+        for i, layer in enumerate(self.layers):
+            # 首次 prefill 时，每层的历史缓存都是 None
+            past_kv = None if past_key_values is None else past_key_values[i]
+
+            x, present_kv = layer(x, past_kv=past_kv)
+            new_key_values.append(present_kv)
 
         x = self.norm(x)
+        logits = self.lm_head(x)  # [B, new_len, vocab_size]
 
-        # [B, T, hidden_size] -> [B, T, vocab_size]
-        logits = self.lm_head(x)
-
-        return logits
+        return logits, new_key_values
