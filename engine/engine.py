@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import dataclass
 
 import torch
+from torch.profiler import record_function   # 只是给 profiler trace 打标签，平时几乎没有开销
 
 from .block_manager import BlockManager, KVPool
 
@@ -69,12 +70,12 @@ class LLMEngine:
 
         while waiting or running:
             step += 1
-            self._admit(waiting, running, step, verbose)
-
-            plan = self._schedule(running)
-            while not plan:
-                self._preempt_one(waiting, running, step, verbose)
+            with record_function("schedule"):
+                self._admit(waiting, running, step, verbose)
                 plan = self._schedule(running)
+                while not plan:
+                    self._preempt_one(waiting, running, step, verbose)
+                    plan = self._schedule(running)
 
             if verbose:
                 self._log(step, plan, running)
@@ -146,10 +147,12 @@ class LLMEngine:
             positions += range(req.num_computed, req.num_computed + n)
             seq_lens.append(n)
 
-        logits = self.model(
-            torch.tensor(input_ids), torch.tensor(positions), seq_lens,
-            [req.block_table for req, _ in plan], self.kv_pool,
-        )
+        device = self.model.device
+        with record_function("model_forward"):
+            logits = self.model(
+                torch.tensor(input_ids, device=device), torch.tensor(positions, device=device),
+                seq_lens, [req.block_table for req, _ in plan], self.kv_pool,
+            )
 
         now = time.perf_counter()
         for row, (req, n) in enumerate(plan):

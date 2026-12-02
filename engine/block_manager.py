@@ -137,20 +137,28 @@ class BlockManager:
 
 class KVPool:
     def __init__(self, num_layers, num_blocks, block_size, num_heads, head_dim,
-                 dtype=torch.float32):
+                 dtype=torch.float32, device="cpu"):
         shape = (num_blocks, block_size, num_heads, head_dim)
-        # 一次性预分配，之后不再申请新内存
-        self.k = [torch.zeros(shape, dtype=dtype) for _ in range(num_layers)]
-        self.v = [torch.zeros(shape, dtype=dtype) for _ in range(num_layers)]
+        # 一次性预分配，之后不再申请新内存（GPU 上就是显存里的一大块）
+        self.k = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(num_layers)]
+        self.v = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(num_layers)]
         self.block_size = block_size
+        self.device = device
 
     @classmethod
     def for_model(cls, model, num_blocks, block_size):
-        return cls(model.num_layers, num_blocks, block_size, model.num_heads, model.head_dim)
+        """和模型放在同一个 device、用同一个 dtype。"""
+        return cls(model.num_layers, num_blocks, block_size, model.num_heads, model.head_dim,
+                   dtype=model.dtype, device=model.device)
+
+    @property
+    def bytes(self):
+        """KV cache 一共占多少字节（K 和 V，所有层）。"""
+        return 2 * sum(t.numel() * t.element_size() for t in self.k)
 
     def write(self, layer, block_table, positions, k, v):
         """positions: [n]，k/v: [n, H, D]。按地址直接写入（高级索引，一次写 n 个）。"""
-        table = torch.tensor(block_table)
+        table = torch.tensor(block_table, device=self.device)   # CPU → GPU 拷贝
         block_ids = table[positions // self.block_size]   # 逻辑块 → 物理块
         offsets = positions % self.block_size
         self.k[layer][block_ids, offsets] = k
@@ -158,7 +166,7 @@ class KVPool:
 
     def read(self, layer, block_table, length):
         """返回前 length 个 token 的 K/V，各为 [length, H, D]。"""
-        table = torch.tensor(block_table)
+        table = torch.tensor(block_table, device=self.device)   # CPU → GPU 拷贝
         # [块数, block_size, H, D] → 拼成一串 → 截掉最后一块没写满的部分
         k = self.k[layer][table].flatten(0, 1)[:length]
         v = self.v[layer][table].flatten(0, 1)[:length]

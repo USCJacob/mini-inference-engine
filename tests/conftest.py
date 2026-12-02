@@ -1,4 +1,13 @@
-"""端到端测试共用的东西：模型只加载一次，HF greedy generate 的结果当标准答案。"""
+"""
+端到端测试共用的东西：模型只加载一次，HF greedy generate 的结果当标准答案。
+
+    pytest                      # CPU
+    TEST_DEVICE=mps  pytest     # Mac GPU
+    TEST_DEVICE=cuda pytest     # NVIDIA GPU
+HF 参考答案始终在 CPU 上用 fp32 算；我们的模型放在 TEST_DEVICE 上（也是 fp32），结果必须一致。
+"""
+import os
+
 import pytest
 import torch
 
@@ -6,6 +15,7 @@ from engine import EngineConfig, LLMEngine, make_requests
 from model.gpt2 import GPT2
 
 MODEL_ID = "distilbert/distilgpt2"
+DEVICE = os.environ.get("TEST_DEVICE", "cpu")
 
 
 @pytest.fixture(scope="session")
@@ -22,7 +32,7 @@ def hf_model():
 
 @pytest.fixture(scope="session")
 def model():
-    return GPT2.from_pretrained(MODEL_ID)
+    return GPT2.from_pretrained(MODEL_ID, device=DEVICE)
 
 
 @pytest.fixture(scope="session")

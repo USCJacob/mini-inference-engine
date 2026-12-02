@@ -3,6 +3,7 @@
     python run.py           # 演示：打印每一轮的调度过程、生成结果和指标
     python run.py --bench   # 对比 naive / smart 两种调度策略的指标
     python run.py --prefix  # 对比 prefix cache 关 / 开
+    加 --device cuda / mps 在 GPU 上跑（默认 cpu）
 
 改下面的 CONFIG 观察指标变化：num_blocks 越小抢占越多，token_budget 越大切块越少。
 """
@@ -97,7 +98,8 @@ def prefix(model, tokenizer):
 
 if __name__ == "__main__":
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
-    model = GPT2.from_pretrained(MODEL_ID)
+    device = sys.argv[sys.argv.index("--device") + 1] if "--device" in sys.argv else "cpu"
+    model = GPT2.from_pretrained(MODEL_ID, device=device)
     if "--bench" in sys.argv:
         bench(model, tokenizer)
     elif "--prefix" in sys.argv:

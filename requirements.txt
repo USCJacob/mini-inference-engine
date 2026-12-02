@@ -1,0 +1,5 @@
+# torch 不写死版本：GPU 机器上一般已经装好了和 CUDA 匹配的版本，别覆盖它
+torch>=2.2
+transformers>=4.40,<5
+pytest>=7
+matplotlib>=3.7

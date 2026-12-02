@@ -33,8 +33,9 @@ def test_logits_match_hf(model, tokenizer, hf_model):
     ids = req.prompt_ids
     engine.block_manager.allocate(req, len(ids))
 
-    ours = model(torch.tensor(ids), torch.arange(len(ids)), [len(ids)],
-                 [req.block_table], engine.kv_pool)[0]
+    d = model.device
+    ours = model(torch.tensor(ids, device=d), torch.arange(len(ids), device=d), [len(ids)],
+                 [req.block_table], engine.kv_pool)[0].cpu()
     ref = hf_model(torch.tensor([ids])).logits[0, -1]
     assert (ours - ref).abs().max() < 1e-3
 

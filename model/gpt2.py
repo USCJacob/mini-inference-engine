@@ -13,6 +13,7 @@ GPT-2：结构是自己写的，权重从 HF 加载。
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.profiler import record_function
 
 from .attention import scaled_dot_product_attention
 
@@ -39,22 +40,23 @@ class GPT2Attention(nn.Module):
         # 2. 按请求切段，每段单独做 attention
         outputs = []
         start = 0
-        for n, block_table in zip(seq_lens, block_tables):
-            seg = slice(start, start + n)
-            past_len = positions[start].item()     # 这一段之前已经存了几个 token
+        with record_function("attention_loop"):
+            for n, block_table in zip(seq_lens, block_tables):
+                seg = slice(start, start + n)
+                past_len = positions[start].item()     # 这一段之前已经存了几个 token
 
-            past_kv = None
-            if past_len > 0:                       # 从池子里读出历史 KV
-                past_k, past_v = kv_pool.read(layer, block_table, past_len)
-                past_kv = (to_4d(past_k), to_4d(past_v))
+                past_kv = None
+                if past_len > 0:                       # 从池子里读出历史 KV
+                    past_k, past_v = kv_pool.read(layer, block_table, past_len)
+                    past_kv = (to_4d(past_k), to_4d(past_v))
 
-            out, _ = scaled_dot_product_attention(
-                to_4d(q[seg]), to_4d(k[seg]), to_4d(v[seg]), past_kv=past_kv
-            )
-            kv_pool.write(layer, block_table, positions[seg], k[seg], v[seg])
+                out, _ = scaled_dot_product_attention(
+                    to_4d(q[seg]), to_4d(k[seg]), to_4d(v[seg]), past_kv=past_kv
+                )
+                kv_pool.write(layer, block_table, positions[seg], k[seg], v[seg])
 
-            outputs.append(out[0].transpose(0, 1).reshape(n, hidden))
-            start += n
+                outputs.append(out[0].transpose(0, 1).reshape(n, hidden))
+                start += n
 
         # 3. 拼回 [N, hidden]，再逐 token 做输出投影
         return self.c_proj(torch.cat(outputs))
@@ -116,11 +118,19 @@ class GPT2(nn.Module):
             x = block(x, layer, positions, seq_lens, block_tables, kv_pool)
 
         # seq_lens=[1,1,4] → 每个请求最后一个 token 的下标 [0, 1, 5]
-        last_idx = torch.tensor(seq_lens).cumsum(0) - 1
+        last_idx = torch.tensor(seq_lens, device=x.device).cumsum(0) - 1
         return self.lm_head(self.ln_f(x[last_idx]))
 
+    @property
+    def device(self):
+        return self.lm_head.weight.device
+
+    @property
+    def dtype(self):
+        return self.lm_head.weight.dtype
+
     @classmethod
-    def from_pretrained(cls, model_id="distilbert/distilgpt2"):
+    def from_pretrained(cls, model_id="distilbert/distilgpt2", device="cpu", dtype=torch.float32):
         from transformers import AutoModelForCausalLM
 
         hf = AutoModelForCausalLM.from_pretrained(model_id)
@@ -137,4 +147,5 @@ class GPT2(nn.Module):
             state[name] = w
 
         model.load_state_dict(state)   # strict：名字或形状对不上会直接报错
-        return model.eval()
+        model.lm_head.weight = model.wte.weight   # 和 HF 一样共用一份权重（GPT-2 的 tied embedding）
+        return model.to(device=device, dtype=dtype).eval()
