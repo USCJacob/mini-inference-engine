@@ -2,6 +2,7 @@
 """
     python run.py           # 演示：打印每一轮的调度过程、生成结果和指标
     python run.py --bench   # 对比 naive / smart 两种调度策略的指标
+    python run.py --prefix  # 对比 prefix cache 关 / 开
 
 改下面的 CONFIG 观察指标变化：num_blocks 越小抢占越多，token_budget 越大切块越少。
 """
@@ -29,10 +30,23 @@ PROMPTS = [
     "Scientists have recently discovered that",
 ]
 
+# 共用一段 system prompt（18 个 token = 4 个满块 + 2 个零头）
+SYSTEM = "You are a helpful assistant. Answer the question below in one short sentence.\nQuestion:"
+SHARED_PROMPTS = [SYSTEM + q for q in [
+    " What is the capital of France?",
+    " Why is the sky blue?",
+    " How do plants make food?",
+    " What is two plus two?",
+    " Who wrote Romeo and Juliet?",
+    " What is the largest ocean?",
+    " How far away is the Moon?",
+    " What do bees make?",
+]]
 
-def run(model, tokenizer, config, verbose=False):
+
+def run(model, tokenizer, config, verbose=False, prompts=PROMPTS):
     engine = LLMEngine(model, config)
-    requests = engine.generate(make_requests(tokenizer, PROMPTS, MAX_NEW_TOKENS), verbose)
+    requests = engine.generate(make_requests(tokenizer, prompts, MAX_NEW_TOKENS), verbose)
     total_time = max(r.token_times[-1] for r in requests) - requests[0].arrival_time
     return requests, summarize(requests, total_time)
 
@@ -48,8 +62,8 @@ def demo(model, tokenizer):
 
 def bench(model, tokenizer):
     run(model, tokenizer, CONFIG)   # 预热一次，避免第一次运行偏慢
-    naive_reqs, naive = run(model, tokenizer, EngineConfig(**{**vars(CONFIG), "smart_policy": False}))
-    smart_reqs, smart = run(model, tokenizer, EngineConfig(**{**vars(CONFIG), "smart_policy": True}))
+    naive_reqs, naive = run(model, tokenizer, with_(CONFIG, smart_policy=False))
+    smart_reqs, smart = run(model, tokenizer, with_(CONFIG, smart_policy=True))
 
     for a, b in zip(naive_reqs, smart_reqs):
         assert a.output_ids == b.output_ids, f"{a.name} 两种策略的输出不一致！"
@@ -61,7 +75,32 @@ def bench(model, tokenizer):
     print("\n✅ 两种策略的生成结果完全一致（时间类指标有 ±10% 噪声，以确定性指标为准）")
 
 
+def with_(config, **changes):
+    return EngineConfig(**{**vars(config), **changes})
+
+
+def prefix(model, tokenizer):
+    run(model, tokenizer, CONFIG)   # 预热
+    cases = [
+        ("共用 system prompt（块充足）", SHARED_PROMPTS, with_(CONFIG, num_blocks=64)),
+        ("各不相同的 prompt（块很紧，会抢占）", PROMPTS, CONFIG),
+    ]
+    for title, prompts, config in cases:
+        off_reqs, off = run(model, tokenizer, with_(config, enable_prefix_cache=False), prompts=prompts)
+        on_reqs, on = run(model, tokenizer, with_(config, enable_prefix_cache=True), prompts=prompts)
+        for a, b in zip(off_reqs, on_reqs):
+            assert a.output_ids == b.output_ids, f"{a.name} 开关 prefix cache 输出不一致！"
+        print(f"\n=== {title}：{config.num_blocks} 块，max_running={config.max_running} ===")
+        print_comparison({"cache 关": off, "cache 开": on})
+    print("\n✅ 开关 prefix cache 生成结果完全一致")
+
+
 if __name__ == "__main__":
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
     model = GPT2.from_pretrained(MODEL_ID)
-    bench(model, tokenizer) if "--bench" in sys.argv else demo(model, tokenizer)
+    if "--bench" in sys.argv:
+        bench(model, tokenizer)
+    elif "--prefix" in sys.argv:
+        prefix(model, tokenizer)
+    else:
+        demo(model, tokenizer)

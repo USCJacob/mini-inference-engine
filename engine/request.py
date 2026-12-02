@@ -26,6 +26,12 @@ class Request:
     finish_step: int = 0                                    # 在第几轮完成
     num_preempted: int = 0                                  # 被抢占了几次
     num_recomputed: int = 0                                 # 因为抢占丢掉、要重算的 token 数
+    num_scheduled: int = 0                                  # 一共送进模型算了多少 token（含重算）
+    num_cached: int = 0                                     # 有多少 token 直接从 prefix cache 命中
+
+    @property
+    def token_ids(self):
+        return self.prompt_ids + self.output_ids
 
     @property
     def num_tokens(self):
@@ -46,7 +52,7 @@ class Request:
 
     def pending_tokens(self, n):
         """接下来要算的 n 个 token（可能跨越 prompt 和已生成的输出）。"""
-        return (self.prompt_ids + self.output_ids)[self.num_computed:self.num_computed + n]
+        return self.token_ids[self.num_computed:self.num_computed + n]
 
 
 def make_requests(tokenizer, prompts, max_new_tokens):

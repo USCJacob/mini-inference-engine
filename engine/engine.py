@@ -1,12 +1,13 @@
 """
-推理引擎主循环：continuous batching + chunked prefill + PagedAttention + 抢占。
+推理引擎主循环：continuous batching + chunked prefill + PagedAttention + 抢占 + prefix caching。
 
 每一轮：
-    1. 接纳：把等待队列里的请求放进 running（can_admit 决定能不能放）
+    1. 接纳：把等待队列里的请求放进 running（can_admit 决定能不能放），
+             先查 prefix cache，命中的部分不用算
     2. 调度：按 token 预算决定每个请求这一轮算几个 token，并申请好 KV 块
              块不够、谁都动不了 → 抢占一个请求（choose_victim 决定抢谁）
     3. 执行：所有请求本轮的 token 压平，只调用一次模型
-    4. 收尾：完成的请求释放块
+    4. 收尾：新写满的块登记进 prefix cache；完成的请求释放块
 """
 import time
 from collections import deque
@@ -25,6 +26,7 @@ class EngineConfig:
     max_running: int = 4       # 最多同时运行几个请求
     watermark: int = 1         # 接纳新请求时，给正在 decode 的请求预留几块
     smart_policy: bool = True  # False = 最朴素的接纳/抢占策略，用来对比
+    enable_prefix_cache: bool = False   # 相同前缀的 KV 块在请求之间共用
 
 
 # ---------------- 调度策略 ----------------
@@ -51,7 +53,8 @@ class LLMEngine:
     def __init__(self, model, config=None):
         self.model = model
         self.config = config or EngineConfig()
-        self.block_manager = BlockManager(self.config.num_blocks, self.config.block_size)
+        self.block_manager = BlockManager(self.config.num_blocks, self.config.block_size,
+                                          self.config.enable_prefix_cache)
         self.kv_pool = KVPool.for_model(model, self.config.num_blocks, self.config.block_size)
 
     def generate(self, requests, verbose=False):
@@ -66,7 +69,7 @@ class LLMEngine:
 
         while waiting or running:
             step += 1
-            self._admit(waiting, running)
+            self._admit(waiting, running, step, verbose)
 
             plan = self._schedule(running)
             while not plan:
@@ -85,13 +88,19 @@ class LLMEngine:
 
         return requests
 
-    def _admit(self, waiting, running):
+    def _admit(self, waiting, running, step, verbose):
         cfg = self.config
         while waiting and len(running) < cfg.max_running and (
             # running 为空时无论如何接纳一个，否则会永远卡住
             not running or can_admit(waiting[0], self.block_manager, cfg.smart_policy, cfg.watermark)
         ):
-            running.append(waiting.popleft())
+            req = waiting.popleft()
+            hit = self.block_manager.match_prefix(req)
+            req.num_cached += hit
+            if verbose and hit:
+                print(f"轮次 {step:>2}  ✨ {req.name} 命中 prefix cache {hit} 个 token"
+                      f"（共 {req.num_tokens} 个）")
+            running.append(req)
 
     def _schedule(self, running):
         """返回 [(req, 本轮算几个 token)]，并为它们申请好块。"""
@@ -145,6 +154,8 @@ class LLMEngine:
         now = time.perf_counter()
         for row, (req, n) in enumerate(plan):
             req.num_computed += n
+            req.num_scheduled += n
+            self.block_manager.cache_full_blocks(req)   # num_computed 刚推进，可能有块刚被写满
             # cache 追上全部 token（decode，或 prefill 最后一块）时 logits 才是"下一个 token"
             # 的预测；prefill 中间块的直接丢掉
             if req.num_pending == 0:

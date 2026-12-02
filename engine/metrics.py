@@ -6,9 +6,11 @@
     最大卡顿  相邻两个 token 之间最长的间隔。被抢占、或被长 prefill 挡住时会变大
     吞吐量    所有请求生成的 token 总数 / 总耗时。服务器整体的效率
 
-另外两个衡量"浪费"的计数：
+几个计数（确定性的，没有噪声）：
     抢占次数      请求被收回块的次数
-    重算 token 数  抢占时丢掉的 KV（这些 token 之后要重新 prefill 一遍）
+    重算 token 数  抢占时丢掉的 KV（如果开了 prefix cache，回来时可能又命中，不一定真要重算）
+    计算 token 数  一共送进模型算了多少 token——真正的计算量
+    命中 token 数  直接从 prefix cache 拿到 KV、不用算的 token 数
 """
 from statistics import mean
 
@@ -36,6 +38,8 @@ def summarize(requests, total_time):
         "总轮次": max(r.finish_step for r in requests),
         "抢占次数": sum(r.num_preempted for r in requests),
         "重算 token 数": sum(r.num_recomputed for r in requests),
+        "计算 token 数": sum(r.num_scheduled for r in requests),
+        "命中 token 数": sum(r.num_cached for r in requests),
     }
 
 
